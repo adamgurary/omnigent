@@ -51,7 +51,7 @@ import {
   useGrantPermission,
   useRevokePermission,
 } from "@/hooks/usePermissions";
-import { useSession } from "@/hooks/useSession";
+import { sessionQueryOptions, useSession } from "@/hooks/useSession";
 import { usePublicSharingMaxLevel } from "@/hooks/useSharing";
 import { useUserSearch } from "@/hooks/useUserSearch";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
@@ -111,6 +111,11 @@ type PermissionsModalProps = {
       sessionId: string;
       workspace?: string | null;
       filePath?: string;
+      /**
+       * Sharing `filePath` may turn on workspace file sharing (the default). False for an entry
+       * point that only shares a file once the owner has shared the workspace's files.
+       */
+      enablesWorkspaceSharing?: boolean;
       automation?: undefined;
       workflow?: undefined;
       gadget?: undefined;
@@ -141,6 +146,14 @@ type PermissionsModalProps = {
     }
 );
 
+/** What sharing one file opens up: the whole workspace, to every reader of the session. */
+const FILE_SHARE_SCOPE_NOTICE =
+  "Everyone with view access to this session, including anyone with its link, can read all of its workspace files, not just this one.";
+
+/** Shown where the dialog shares a file only once the owner has shared the workspace's files. */
+export const WORKSPACE_FILES_NOT_SHARED_MESSAGE =
+  "Workspace files aren't shared. Turn on All workspace files to share this file.";
+
 function shareTarget(props: PermissionsModalProps): ShareTarget {
   if (props.automation !== undefined) return { kind: "automation", id: props.automation.id };
   if (props.workflow !== undefined) return { kind: "workflow", id: props.workflow.id };
@@ -150,6 +163,8 @@ function shareTarget(props: PermissionsModalProps): ShareTarget {
 
 export function PermissionsModal(props: PermissionsModalProps) {
   const { workspace, filePath, open, onOpenChange } = props;
+  const enablesWorkspaceSharing =
+    props.sessionId !== undefined ? (props.enablesWorkspaceSharing ?? true) : true;
   const target = shareTarget(props);
   // An automation has no public access, workspace files or link: its grantees
   // read the sessions its runs create. Nor does a workflow: its grantees run it.
@@ -259,6 +274,16 @@ export function PermissionsModal(props: PermissionsModalProps) {
     checkingPermissions || grant.isPending || revoke.isPending || shareWorkspace.isPending;
   const visibleError = error ?? (fileShareUnavailable ? sessionError?.message : null);
 
+  // Where this dialog may not turn workspace files on, it rereads the session so a share made
+  // elsewhere, or turned off elsewhere, counts.
+  async function requireSharedWorkspaceFiles() {
+    if (!filePath || enablesWorkspaceSharing) return;
+    const fresh = await queryClient.fetchQuery({ ...sessionQueryOptions(sessionId), staleTime: 0 });
+    if (fresh.shareWorkspaceFiles === true) return;
+    setError(WORKSPACE_FILES_NOT_SHARED_MESSAGE);
+    throw new Error(WORKSPACE_FILES_NOT_SHARED_MESSAGE);
+  }
+
   async function prepareFileShare() {
     if (!filePath) return;
     if (fileShareUnavailable) {
@@ -266,7 +291,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
       setError(message);
       throw new Error(message);
     }
-    if (!workspaceShared) await shareWorkspace.mutateAsync(true);
+    await requireSharedWorkspaceFiles();
+    if (!workspaceShared && enablesWorkspaceSharing) await shareWorkspace.mutateAsync(true);
   }
 
   async function openMobileLink() {
@@ -300,6 +326,8 @@ export function PermissionsModal(props: PermissionsModalProps) {
   ) {
     let accessGranted = existingLevel >= level;
     try {
+      // A file share that can't turn workspace files on grants nothing until they're shared.
+      await requireSharedWorkspaceFiles();
       if (!accessGranted) {
         const saved = await grant.mutateAsync({ userId, level, ensureMinimum });
         accessGranted = true;
@@ -560,8 +588,12 @@ export function PermissionsModal(props: PermissionsModalProps) {
             <InfoIcon />
             <AlertTitle>Shares the entire session and all workspace files</AlertTitle>
             <AlertDescription>
-              Includes all messages. Sharing enables files for every session reader. New invites
-              default to read-only; existing permissions stay.
+              {FILE_SHARE_SCOPE_NOTICE}{" "}
+              {!workspaceShared &&
+                (enablesWorkspaceSharing
+                  ? "Sharing this file turns that on. "
+                  : `${WORKSPACE_FILES_NOT_SHARED_MESSAGE} `)}
+              Includes all messages. New invites default to read-only; existing permissions stay.
             </AlertDescription>
           </Alert>
         )}
@@ -1162,7 +1194,8 @@ function CopyLinkButton({
     }
     if (prepared.status === "rejected") {
       console.warn("Failed to prepare file share", prepared.reason);
-      const message = (prepared.reason as Error).message;
+      // The sentence goes on after the reason, so its own full stop is dropped.
+      const message = (prepared.reason as Error).message.replace(/\.$/, "");
       if (clipboard.status === "fulfilled") {
         onError(
           `Link copied, but file sharing failed: ${message}. Please try again before sharing this link.`,
