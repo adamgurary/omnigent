@@ -3951,6 +3951,9 @@ function AppShellImpl() {
                         terminalKeys={
                           activeConv != null || activeSession != null ? openTerminals : null
                         }
+                        appPaneAgentKey={
+                          terminalFirst && agentTerminal ? terminalTabKey(agentTerminal) : null
+                        }
                         autoFocusTerminalKey={
                           autoFocusTerminalRef.current?.conversationId === conversationId
                             ? autoFocusTerminalRef.current.key
